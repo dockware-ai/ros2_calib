@@ -353,8 +353,35 @@ def _drop_outlier_tags(obj, img, paths, rvecs, tvecs, K, D, project,
     return new_obj, new_img, new_paths, n_tags, n_views, thresh
 
 
+class DegenerateViewsError(RuntimeError):
+    """The solver cannot initialise these views (indices); drop them and refit."""
+
+    def __init__(self, indices, message):
+        super().__init__(message)
+        self.indices = indices
+
+
+def _fit_dropping_degenerate(calib_fn, obj, img, paths, image_size):
+    """calib_fn, minus any views it reports as impossible to initialise.
+
+    Returns (calib_fn result, obj, img, paths) for the views actually fitted.
+    """
+    while True:
+        try:
+            return calib_fn(obj, img, image_size), obj, img, paths
+        except DegenerateViewsError as e:
+            drop = set(e.indices)
+            names = [paths[i].name for i in sorted(drop)]
+            print(f"  [reject] dropping {len(drop)} view(s) the solver cannot initialise "
+                  f"(degenerate board pose): {', '.join(names)}")
+            keep = [i for i in range(len(obj)) if i not in drop]
+            obj = [obj[i] for i in keep]
+            img = [img[i] for i in keep]
+            paths = [paths[i] for i in keep]
+
+
 def calibrate_robust(all_obj, all_img, used_paths, image_size, calib_fn, project,
-                     abs_thresh=1.0, rel_thresh=2.5, min_frac=0.6, max_iters=6,
+                     abs_thresh=1.0, rel_thresh=2.5, min_frac=0.6, max_iters=10,
                      pt_abs_thresh=1.0, pt_rel_thresh=3.0, min_tags=2):
     """Calibrate, drop the worst-fitting tags and views, refit — until stable.
 
@@ -373,7 +400,8 @@ def calibrate_robust(all_obj, all_img, used_paths, image_size, calib_fn, project
     min_keep = max(4, int(round(len(all_obj) * min_frac)))
     result = None
     for it in range(max_iters):
-        K, D, rvecs, tvecs, rms = calib_fn(obj, img, image_size)
+        (K, D, rvecs, tvecs, rms), obj, img, paths = _fit_dropping_degenerate(
+            calib_fn, obj, img, paths, image_size)
         errs = _view_reproj_errors(obj, img, rvecs, tvecs, K, D, project)
         result = (K, D, rvecs, tvecs, rms, obj, img, paths, errs)
 
@@ -426,60 +454,299 @@ def print_view_errors(used_paths, errs, model_name):
 def _fisheye_seed_focals(image_size):
     """Candidate seed focal lengths, from the equidistant model f = r_max / θ_max.
 
-    One seed is not enough: cv2.fisheye's InitExtrinsics is razor-sensitive to the
-    guess and aborts with "(-215) fabs(norm_u1) > 0" on seeds that happen to make a
-    view's init homography degenerate — on the context set the 185°-FOV seed (618.79)
-    dies while 619.0 and 630.0 both succeed. Every seed that survives converges to
-    the same optimum, so the seed only decides whether the solver starts at all.
-    Spans 185° down to 60° FOV plus a few nearby values so a dead seed has neighbours.
+    Spans 185° down to 120° FOV; the fit is run from each and the lowest cost wins.
     """
     r_max = min(image_size) / 2.0
-    fovs = [185.0, 170.0, 150.0, 130.0, 120.0, 100.0, 90.0, 75.0, 60.0]
-    return [r_max / np.deg2rad(fov / 2.0) for fov in fovs]
+    return [r_max / np.deg2rad(fov / 2.0) for fov in (185.0, 150.0, 120.0)]
+
+
+FISHEYE_INIT_MAX_THETA = np.deg2rad(80.0)  # pinhole pose init is unusable beyond this
+
+
+def _rodrigues_batch(r):
+    """(V, 3) rotation vectors -> (V, 3, 3) matrices."""
+    th = np.linalg.norm(r, axis=1)
+    k = r / np.where(th > 1e-12, th, 1.0)[:, None]
+    Kx = np.zeros((len(r), 3, 3))
+    Kx[:, 0, 1], Kx[:, 0, 2], Kx[:, 1, 2] = -k[:, 2], k[:, 1], -k[:, 0]
+    Kx[:, 1, 0], Kx[:, 2, 0], Kx[:, 2, 1] = k[:, 2], -k[:, 1], k[:, 0]
+    s, c = np.sin(th)[:, None, None], np.cos(th)[:, None, None]
+    return np.eye(3)[None] + s * Kx + (1 - c) * (Kx @ Kx)
+
+
+def _fisheye_project_all(intr, poses, obj, view):
+    """OpenCV fisheye projection (equidistant, k1..k4, no skew) of every point at once."""
+    fx, fy, cx, cy, k1, k2, k3, k4 = intr
+    R = _rodrigues_batch(poses[:, :3])
+    Xc = np.einsum("nij,nj->ni", R[view], obj) + poses[view, 3:]
+    a, b = Xc[:, 0] / Xc[:, 2], Xc[:, 1] / Xc[:, 2]
+    r = np.sqrt(a * a + b * b)
+    th = np.arctan(r)
+    t2 = th * th
+    thd = th * (1 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
+    sc = np.where(r > 1e-12, thd / np.where(r > 1e-12, r, 1.0), 1.0)
+    return np.stack([fx * a * sc + cx, fy * b * sc + cy], axis=1)
+
+
+def _fisheye_pose_candidates(obj, img, K, D):
+    """Both planar-PnP (IPPE) poses, in front of the camera, of points unwarped with K, D.
+
+    A small or oblique board fits two mirror-image tilts almost equally well, so the
+    caller has to try both: a pose that starts on the wrong one stays there.
+    """
+    th_d = np.hypot((img[:, 0] - K[0, 2]) / K[0, 0], (img[:, 1] - K[1, 2]) / K[1, 1])
+    ok = th_d < FISHEYE_INIT_MAX_THETA
+    if ok.sum() < 6:
+        return []
+    norm = cv2.fisheye.undistortPoints(
+        img[ok].reshape(-1, 1, 2), K, D.reshape(4, 1)).reshape(-1, 2)
+    if not np.isfinite(norm).all():
+        return []
+    try:
+        n, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+            obj[ok], norm, np.eye(3), None, flags=cv2.SOLVEPNP_IPPE)
+    except cv2.error:
+        return []
+    return [np.concatenate([rv.ravel(), tv.ravel()])
+            for rv, tv in zip(rvecs[:n], tvecs[:n]) if tv[2, 0] > 0]
+
+
+def _fisheye_init_pose(obj, img, K, D):
+    """Board pose from a planar PnP on points unwarped with the fisheye model K, D."""
+    th_d = np.hypot((img[:, 0] - K[0, 2]) / K[0, 0], (img[:, 1] - K[1, 2]) / K[1, 1])
+    ok = th_d < FISHEYE_INIT_MAX_THETA
+    if ok.sum() < 6:
+        return None
+    norm = cv2.fisheye.undistortPoints(
+        img[ok].reshape(-1, 1, 2), K, D.reshape(4, 1)).reshape(-1, 2)
+    if not np.isfinite(norm).all():
+        return None
+    try:
+        n, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+            obj[ok], norm, np.eye(3), None, flags=cv2.SOLVEPNP_IPPE)
+    except cv2.error:
+        return None
+    best = None
+    for rv, tv in zip(rvecs[:n], tvecs[:n]):
+        if tv[2, 0] <= 0:
+            continue
+        proj, _ = cv2.projectPoints(obj[ok], rv, tv, np.eye(3), None)
+        e = float(np.mean(np.linalg.norm(proj.reshape(-1, 2) - norm, axis=1)))
+        if best is None or e < best[0]:
+            best = (e, np.concatenate([rv.ravel(), tv.ravel()]))
+    return None if best is None else best[1]
+
+
+FISHEYE_STEP_INTR = np.array([1e-3, 1e-3, 1e-3, 1e-3, 1e-7, 1e-7, 1e-7, 1e-7])
+FISHEYE_STEP_POSE = np.array([1e-7, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7])
+FISHEYE_HUBER_PX = 2.0  # corners further off than this count linearly, not squared
+
+
+def _fisheye_bundle_adjust(obj, img, view, V, intr, poses, max_iter=100, fix_intr=False):
+    """Levenberg-Marquardt over [fx fy cx cy k1..k4] + one 6-dof pose per view.
+
+    Forward-difference Jacobian (8 + 6 projections of all points per iteration: views
+    are independent, so one pose column is perturbed in every view at once), normal
+    equations reduced to 8x8 by the Schur complement on the block-diagonal pose part.
+    Huber loss (iteratively reweighted): one wild corner -- a grazing view near the edge
+    of the fisheye can start 1000+ px off -- would otherwise dominate the cost and stall
+    every step. The caller's outlier rejection removes such corners afterwards.
+    fix_intr refines the poses only. Returns (intr, poses, residuals (N, 2), robust cost).
+    """
+    k = FISHEYE_HUBER_PX
+
+    def res(i, ps):
+        return _fisheye_project_all(i, ps, obj, view) - img
+
+    def cost_of(r):
+        e = np.sqrt(np.sum(r * r, axis=1))
+        c = float(np.sum(np.where(e <= k, e * e, 2 * k * e - k * k)))
+        return c if np.isfinite(c) else np.inf
+
+    r = res(intr, poses)
+    cost = cost_of(r)
+    lam = 1e-3
+    for _ in range(max_iter):
+        Ji = np.zeros((len(obj), 2, 8))
+        for c in range(0 if fix_intr else 8):
+            ip = intr.copy()
+            ip[c] += FISHEYE_STEP_INTR[c]
+            Ji[:, :, c] = (res(ip, poses) - r) / FISHEYE_STEP_INTR[c]
+        Jp = np.empty((len(obj), 2, 6))
+        for c in range(6):
+            pp = poses.copy()
+            pp[:, c] += FISHEYE_STEP_POSE[c]
+            Jp[:, :, c] = (res(intr, pp) - r) / FISHEYE_STEP_POSE[c]
+
+        e = np.sqrt(np.sum(r * r, axis=1))
+        w = np.where(e <= k, 1.0, k / np.maximum(e, 1e-12))
+        Hii = np.einsum("n,nki,nkj->ij", w, Ji, Ji)
+        gi = np.einsum("n,nki,nk->i", w, Ji, r)
+        Hpp = np.zeros((V, 6, 6))
+        Hip = np.zeros((V, 8, 6))
+        gp = np.zeros((V, 6))
+        np.add.at(Hpp, view, np.einsum("n,nki,nkj->nij", w, Jp, Jp))
+        np.add.at(Hip, view, np.einsum("n,nki,nkj->nij", w, Ji, Jp))
+        np.add.at(gp, view, np.einsum("n,nki,nk->ni", w, Jp, r))
+
+        improved = False
+        for _ in range(12):
+            Hii_d = Hii + lam * np.diag(np.diag(Hii) + 1e-12)
+            Hpp_d = Hpp + lam * (np.eye(6) * (np.diagonal(Hpp, axis1=1, axis2=2)[:, None, :]
+                                              + 1e-12))
+            try:
+                inv = np.linalg.inv(Hpp_d)
+                HipInv = Hip @ inv  # (V, 8, 6)
+                if fix_intr:
+                    di = np.zeros(8)
+                else:
+                    S = Hii_d - np.einsum("vij,vkj->ik", HipInv, Hip)
+                    b = -gi + np.einsum("vij,vj->i", HipInv, gp)
+                    di = np.linalg.solve(S, b)
+            except np.linalg.LinAlgError:
+                lam *= 10
+                continue
+            dp = -np.einsum("vij,vj->vi", inv, gp + np.einsum("vji,j->vi", Hip, di))
+            new_intr, new_poses = intr + di, poses + dp
+            r_new = res(new_intr, new_poses)
+            c_new = cost_of(r_new)
+            if c_new < cost:
+                done = cost - c_new < 1e-10 * cost
+                intr, poses, r, cost = new_intr, new_poses, r_new, c_new
+                lam = max(lam / 10, 1e-9)
+                improved = True
+                break
+            lam *= 10
+        if not improved or done:
+            break
+    return intr, poses, r, cost
+
+
+FISHEYE_REPAIR_ROUNDS = 3
+
+
+def _fisheye_view_errors(objs, imgs, intr, poses):
+    obj = np.concatenate(objs)
+    img = np.concatenate(imgs)
+    idx = np.concatenate([np.full(len(o), v) for v, o in enumerate(objs)])
+    e = np.linalg.norm(_fisheye_project_all(intr, poses, obj, idx) - img, axis=1)
+    return np.bincount(idx, weights=e) / np.bincount(idx)
+
+
+def _repair_poses(objs, imgs, intr, poses, refit):
+    """Re-seat views stuck on the wrong pose, then refit; returns (intr, poses).
+
+    A view far worse than the rest is re-initialised from both planar-PnP poses under
+    the fitted lens and pose-refined with the lens fixed; the best pose is kept if it at
+    least halves the view's error. Views whose data really are bad stay bad, and the
+    caller's rejection drops them.
+    """
+    for _ in range(FISHEYE_REPAIR_ROUNDS):
+        errs = _fisheye_view_errors(objs, imgs, intr, poses)
+        suspect = np.flatnonzero(errs > max(2.0, 3.0 * float(np.median(errs))))
+        K = np.array([[intr[0], 0.0, intr[2]], [0.0, intr[1], intr[3]], [0.0, 0.0, 1.0]])
+        D = intr[4:8].copy()
+        fixed = 0
+        for v in suspect:
+            best = errs[v]
+            for cand in _fisheye_pose_candidates(objs[v], imgs[v], K, D):
+                _, ps, r, _ = _fisheye_bundle_adjust(
+                    objs[v], imgs[v], np.zeros(len(objs[v]), int), 1, intr, cand[None],
+                    max_iter=30, fix_intr=True)
+                e = float(np.linalg.norm(r, axis=1).mean())
+                if e < best:
+                    best, new = e, ps[0]
+            if best < 0.5 * errs[v]:
+                poses[v] = new
+                fixed += 1
+        if not fixed:
+            break
+        intr, poses = refit(intr, poses)
+    return intr, poses
 
 
 def calibrate_fisheye(all_obj, all_img, image_size):
-    """Run cv2.fisheye.calibrate; returns (K, D, rvecs, tvecs, rms).
+    """Fisheye intrinsics by our own bundle adjustment; returns (K, D, rvecs, tvecs, rms).
 
-    Retries over a ladder of seed focal lengths, then without the intrinsic guess,
-    and returns the first fit that survives (see _fisheye_seed_focals).
+    Same camera model as cv2.fisheye (equidistant + k1..k4, CALIB_FIX_SKEW), solved over
+    intrinsics and every board pose jointly. Poses start from a planar PnP on points
+    unwarped at a seed focal length and are refined, never re-initialised:
+    cv2.fisheye.calibrate re-runs InitExtrinsics on every view at every iteration and
+    aborts the whole fit ("fabs(norm_u1) > 0") as soon as one view's homography init
+    goes degenerate, which wide/oblique sweeps hit routinely. Views left far worse than
+    the rest are retried from the other planar-PnP pose (_repair_poses). Each seed is
+    fitted and the lowest cost wins. Views whose pose cannot be initialised raise
+    DegenerateViewsError for the caller to drop.
     """
-    # fisheye requires shape (N, 1, 3) / (N, 1, 2), float64 for the solver
-    obj_f = [o.reshape(-1, 1, 3).astype(np.float64) for o in all_obj]
-    img_f = [i.reshape(-1, 1, 2).astype(np.float64) for i in all_img]
-
     W, H = image_size
-    base_flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 200, 1e-7)
+    objs = [np.asarray(o, np.float64).reshape(-1, 3) for o in all_obj]
+    imgs = [np.asarray(i, np.float64).reshape(-1, 2) for i in all_img]
+    V = len(objs)
 
-    attempts = [(f0, base_flags | cv2.fisheye.CALIB_USE_INTRINSIC_GUESS)
-                for f0 in _fisheye_seed_focals(image_size)]
-    # Last resort: let OpenCV derive its own initial intrinsics.
-    attempts.append((_fisheye_seed_focals(image_size)[0], base_flags))
+    def fit(views, intr, poses):
+        obj = np.concatenate([objs[v] for v in views])
+        img = np.concatenate([imgs[v] for v in views])
+        idx = np.concatenate([np.full(len(objs[v]), j) for j, v in enumerate(views)])
+        return _fisheye_bundle_adjust(obj, img, idx, len(views), intr, poses)
 
-    last_err = None
-    for f0, flags in attempts:
-        K = np.array([
-            [f0,  0.0, W / 2.0],
-            [0.0, f0,  H / 2.0],
-            [0.0, 0.0, 1.0],
-        ], dtype=np.float64)
-        # Small non-zero seed avoids the D=0 saddle point in the fisheye optimizer
-        D = np.full((4, 1), 0.01, dtype=np.float64)
-        try:
-            rms, K, D, rvecs, tvecs = cv2.fisheye.calibrate(
-                obj_f, img_f, image_size, K, D, flags=flags, criteria=criteria,
-            )
-        except cv2.error as e:
-            last_err = e
+    def model(intr):
+        K = np.array([[intr[0], 0.0, intr[2]], [0.0, intr[1], intr[3]], [0.0, 0.0, 1.0]])
+        return K, intr[4:8].copy()
+
+    best, failed = None, None
+    for f0 in _fisheye_seed_focals(image_size):
+        intr = np.array([f0, f0, W / 2.0, H / 2.0, 0.0, 0.0, 0.0, 0.0])
+        poses = [_fisheye_init_pose(o, i, *model(intr)) for o, i in zip(objs, imgs)]
+        ok = [v for v in range(V) if poses[v] is not None]
+        if len(ok) < max(3, V // 2):
             continue
-        return K, D, rvecs, tvecs, rms
+        # Stage 1: the views that initialise at the seed. Stage 2: the rest, initialised
+        # with the stage-1 lens (their points lie where the seed model is unusable).
+        intr, ps, _, _ = fit(ok, intr, np.array([poses[v] for v in ok]))
+        for v, pv in zip(ok, ps):
+            poses[v] = pv
+        late = [v for v in range(V) if poses[v] is None]
+        for v in late:
+            poses[v] = _fisheye_init_pose(objs[v], imgs[v], *model(intr))
+        bad = [v for v in range(V) if poses[v] is None]
+        if bad:
+            if failed is None or len(bad) < len(failed):
+                failed = bad
+            continue
+        if late:
+            intr, ps, _, _ = fit(list(range(V)), intr, np.array(poses))
+            poses = list(ps)
+        poses = np.array(poses)
 
-    raise RuntimeError(
-        "cv2.fisheye.calibrate failed for every seed focal length; the views are "
-        f"likely degenerate (too few tags, or the board too small in frame). "
-        f"Last OpenCV error: {last_err}"
-    )
+        def refit(i, ps):
+            i2, ps2, _, _ = fit(list(range(V)), i, ps)
+            return i2, ps2
+
+        intr, poses = _repair_poses(objs, imgs, intr, poses, refit)
+        obj = np.concatenate(objs)
+        img = np.concatenate(imgs)
+        idx = np.concatenate([np.full(len(o), v) for v, o in enumerate(objs)])
+        r = _fisheye_project_all(intr, poses, obj, idx) - img
+        e = np.sqrt(np.sum(r * r, axis=1))
+        hk = FISHEYE_HUBER_PX
+        cost = float(np.sum(np.where(e <= hk, e * e, 2 * hk * e - hk * hk)))
+        if np.isfinite(cost) and (best is None or cost < best[0]):
+            best = (cost, (intr, poses, r))
+    if best is None:
+        if failed:
+            raise DegenerateViewsError(
+                failed, f"{len(failed)} view(s) have no usable initial board pose")
+        raise RuntimeError("fisheye bundle adjustment: no seed focal length initialises "
+                           "the board poses")
+
+    intr, poses, r = best[1]
+    fx, fy, cx, cy = intr[:4]
+    K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]])
+    D = intr[4:8].reshape(4, 1).copy()
+    rvecs = [ps[:3].reshape(3, 1).copy() for ps in poses]
+    tvecs = [ps[3:].reshape(3, 1).copy() for ps in poses]
+    rms = float(np.sqrt(np.mean(np.sum(r * r, axis=1))))
+    return K, D, rvecs, tvecs, rms
 
 
 class _InlineList(list):

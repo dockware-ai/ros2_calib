@@ -12,8 +12,11 @@ camera_info YAMLs in the device-config layout:
         debug_context_camera_info.yaml  debug_zoom_camera_info.yaml
 
 Usage:
-    python aprilgrid_detect.py --serial vss_00000041 --context <image_dir>
-    python aprilgrid_detect.py --serial vss_00000041 --zoom <image_dir>
+    python aprilgrid_detect.py --serial vss_00000041
+        both cameras, from vss_00000041_images/{context,zoom}/ next to this script (what
+        intrinsics_photo_capture.py --serial writes); warns if only one has images
+    python aprilgrid_detect.py --serial vss_00000041 --images <dir>     # <dir>/{context,zoom}
+    python aprilgrid_detect.py --serial vss_00000041 --context <dir>    # one camera only
     python aprilgrid_detect.py --serial vss_00000041 --context <dir> --zoom <dir>
 
 Detection, per image:
@@ -38,11 +41,15 @@ not be coplanar. Calibration and outlier rejection are calibrate.py's.
 """
 
 import argparse
+import faulthandler
 import json
+import multiprocessing
 import os
+import re
 import sys
 import time
-from multiprocessing import Pool
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import cv2
@@ -432,10 +439,17 @@ def recover_board(det, shape, pyramid, cam, tags, board, max_hamming):
 
 _DETS = {}
 
+# Workers start from a clean forkserver process, never by forking this one: by the second
+# camera the main process has run multithreaded OpenCV calibration, and a child forked
+# from it can inherit a lock held by one of those threads and hang on its first cv2 call.
+WORKER_START = "forkserver"
+STUCK_DUMP_S = 120  # a worker this long on one image prints its Python stack (repeats)
+
 
 def _init_worker():
     # One detector set per worker. Workers leave via os._exit, so the pupil-apriltags
     # double-free in Detector.__del__ (see calibrate.release_detectors) never runs.
+    faulthandler.enable()  # a crash prints the worker's traceback instead of vanishing
     cv2.setNumThreads(1)
 
     def mk(dec):
@@ -451,9 +465,26 @@ def _init_worker():
     _DETS["coarse"] = mk(2.0)
 
 
+def _log(opts, path, msg):
+    if opts.get("verbose"):
+        print(f"    [worker {os.getpid()}] {path.name}: {msg}", file=sys.stderr, flush=True)
+
+
 def detect_image(job):
-    """Detect, recover and refine all board tags in one image; returns a JSON-able dict."""
+    """detect_image_inner, dumping the worker's stack if one image runs for minutes."""
     path, opts = job
+    _log(opts, path, "start")
+    faulthandler.dump_traceback_later(STUCK_DUMP_S, repeat=True)
+    try:
+        r = detect_image_inner(path, opts)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    _log(opts, path, f"done in {r.get('seconds', 0):.1f}s")
+    return r
+
+
+def detect_image_inner(path, opts):
+    """Detect, recover and refine all board tags in one image; returns a JSON-able dict."""
     t0 = time.time()
     gray = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
     if gray is None:
@@ -474,14 +505,17 @@ def detect_image(job):
     runs = [(gray, "fine", 1), (gray, "coarse", 1), (clahe, "coarse", 1)]
     runs += [(pyramid[lv], "fine", 2**lv) for lv in (1, 2) if lv < len(pyramid)]
     tags = {}
+    _log(opts, path, f"{w}x{h}, pass 1")
     for img, det, scale in runs:
         for d in _DETS[det].detect(img):
             if d.hamming == 0 and tag_cell(d.tag_id) and d.tag_id not in tags:
                 corners = (d.corners.astype(np.float64) + 0.5) * scale - 0.5
                 tags[d.tag_id] = {"corners": corners, "source": 1, "hamming": 0}
     n_pass1 = len(tags)
+    t1 = time.time()
 
     # Pass 2: board-guided recovery.
+    _log(opts, path, f"pass 1: {n_pass1} tags in {t1 - t0:.1f}s, pass 2")
     if opts["pass2"]:
         for board in range(NUM_BOARDS):
             if sum(tag_cell(t)[0] == board for t in tags) >= 2:
@@ -489,6 +523,8 @@ def detect_image(job):
                     _DETS["fine"], gray.shape, pyramid, cam, tags, board, opts["max_hamming"]
                 )
 
+    t2 = time.time()
+    _log(opts, path, f"pass 2: +{len(tags) - n_pass1} tags in {t2 - t1:.1f}s, refine")
     refine_fail = 0
     if opts["refine"]:
         for t in tags.values():
@@ -527,6 +563,7 @@ def detect_image(job):
         "loo": loo_residuals(tags, cam),
         "refine_fail": refine_fail,
         "seconds": time.time() - t0,
+        "stage_seconds": [t1 - t0, t2 - t1, time.time() - t2],
     }
 
 
@@ -647,6 +684,96 @@ def board_counts(result):
     return [sum(int(t) // TAGS_PER_BOARD == b for t in result["tags"]) for b in range(NUM_BOARDS)]
 
 
+def _fmt_s(sec):
+    return f"{sec / 60:.0f}m{sec % 60:02.0f}s" if sec >= 60 else f"{sec:.0f}s"
+
+
+HEARTBEAT_S = 30
+
+
+def detect_with_progress(paths, opts, jobs):
+    """detect_image over paths in worker processes, printing a line per finished image.
+
+    Prints a heartbeat while nothing finishes. A worker that dies (crash or out of memory)
+    would hang a multiprocessing.Pool forever; here the unfinished images are retried with
+    half the workers, and an image that kills the only worker is recorded as an error.
+    """
+    order = {p.name: i for i, p in enumerate(paths)}
+    results = [None] * len(paths)
+    n, done = len(paths), 0
+    t0 = time.time()
+    ctx = multiprocessing.get_context(WORKER_START)
+    pending = list(paths)
+    while pending:
+        workers = min(jobs, len(pending))
+        with ProcessPoolExecutor(workers, mp_context=ctx, initializer=_init_worker) as ex:
+            futs = {ex.submit(detect_image, (p, opts)): p for p in pending}
+            started = {}
+            try:
+                left = set(futs)
+                while left:
+                    finished, left = wait(left, timeout=HEARTBEAT_S, return_when=FIRST_COMPLETED)
+                    now = time.time()
+                    for f in left:
+                        if f.running() and f not in started:
+                            started[f] = now
+                    if not finished:
+                        # The executor marks queued work "running" too; the oldest are real.
+                        running = sorted(
+                            (started[f], order[futs[f].name], futs[f].name)
+                            for f in left
+                            if f in started
+                        )[:workers]
+                        print(
+                            f"  ... still detecting: {done}/{n} done, elapsed "
+                            f"{_fmt_s(now - t0)}; running "
+                            + ", ".join(f"{name} ({_fmt_s(now - s)})" for s, _, name in running),
+                            flush=True,
+                        )
+                    for f in finished:
+                        r = f.result()  # raises BrokenProcessPool if a worker died
+                        results[order[r["image"]]] = r
+                        done += 1
+                        _print_progress(r, done, n, time.time() - t0)
+                pending = []
+            except BrokenProcessPool:
+                pending = [p for p in pending if results[order[p.name]] is None]
+                if workers == 1:
+                    bad = pending.pop(0)  # one worker runs them in order
+                    results[order[bad.name]] = {
+                        "image": bad.name,
+                        "error": "detector crashed on this image (skipped)",
+                    }
+                    done += 1
+                    print(f"  {bad.name}: the detector crashed on this image -- skipped")
+                else:
+                    jobs = max(1, workers // 2)
+                    print(
+                        f"  WARNING: a detection worker died (crash, or out of memory -- see "
+                        f"dmesg); retrying the {len(pending)} unfinished image(s) with "
+                        f"{jobs} worker(s)",
+                        flush=True,
+                    )
+    return results
+
+
+def _print_progress(r, k, n, elapsed):
+    eta = elapsed / k * (n - k)
+    if "error" in r:
+        what = r["error"]
+    else:
+        p1, p2, rf = r["stage_seconds"]
+        what = (
+            f"{len(r['tags']):3d} tags  {r['seconds']:5.1f}s "
+            f"(pass1 {p1:.1f}s, pass2 {p2:.1f}s, refine {rf:.1f}s)"
+        )
+    print(
+        f"  [{k:{len(str(n))}d}/{n}] {r['image'][:34]:34} {what}   "
+        f"elapsed {_fmt_s(elapsed)}, ~{_fmt_s(eta)} left",
+        flush=True,
+    )
+
+
 def detect_folder(image_dir: Path, args, debug_dir: Path | None, prior):
     """Run detection over every image in parallel; print a per-image summary."""
     paths = sorted(p for p in image_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
@@ -657,18 +784,20 @@ def detect_folder(image_dir: Path, args, debug_dir: Path | None, prior):
         "max_hamming": args.max_hamming,
         "pass2": not args.no_pass2,
         "refine": not args.no_refine,
+        "verbose": args.verbose,
     }
-    print(f"Detecting tags in {len(paths)} images with {args.jobs} worker(s) …")
-    with Pool(min(args.jobs, len(paths)), initializer=_init_worker) as pool:
-        results = pool.map(detect_image, [(p, opts) for p in paths])
-        if debug_dir is not None:
-            debug_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Detecting tags in {len(paths)} images with {args.jobs} worker(s) …", flush=True)
+    results = detect_with_progress(paths, opts, args.jobs)
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        ctx = multiprocessing.get_context(WORKER_START)
+        with ctx.Pool(min(args.jobs, len(paths)), initializer=_init_worker) as pool:
             pool.map(
                 render_debug,
                 [(p, r, debug_dir) for p, r in zip(paths, results) if "error" not in r],
             )
-            with open(debug_dir / "detections.json", "w") as f:
-                json.dump({"tag_size": TAG_SIZE, "images": results}, f)
+        with open(debug_dir / "detections.json", "w") as f:
+            json.dump({"tag_size": TAG_SIZE, "images": results}, f)
 
     print(
         f"\n  {'image':34} {'tags':>4} {'+p2':>4} {'miss':>4}  "
@@ -770,6 +899,239 @@ def load_prior(path: Path | None, model: str):
     }
 
 
+# ── Per-view diagnostic report (--report) ────────────────────────────────────
+
+POSE_RE = re.compile(r"_y(-?\d+(?:\.\d+)?)_p(-?\d+(?:\.\d+)?)")
+
+
+def solve_view_pose(obj, img, K, D, fisheye, project):
+    """Best pose of one flat board under fixed intrinsics, independent of the calibration.
+
+    Normalizes the corners through the lens model, takes both IPPE solutions (a planar
+    target has two), refines each with LM and keeps the one that reprojects best.
+    Then drops the worst tags and refits (see below). Returns (rvec, tvec, per-point
+    error px, inlier-tag mask) or None if the model can't undistort the corners.
+    """
+    pts = img.reshape(-1, 1, 2).astype(np.float64)
+    if fisheye:
+        norm = cv2.fisheye.undistortPoints(pts, K, np.asarray(D, np.float64).reshape(4, 1))
+    else:
+        norm = cv2.undistortPoints(pts, K, D)
+    norm = norm.reshape(-1, 2)
+    if not np.all(np.isfinite(norm)):
+        return None
+    obj64 = obj.astype(np.float64)
+    try:
+        _, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+            obj64, norm, np.eye(3), None, flags=cv2.SOLVEPNP_IPPE
+        )
+    except cv2.error:
+        return None
+    best = None
+    for r, t in zip(rvecs, tvecs):
+        r, t = cv2.solvePnPRefineLM(obj64, norm, np.eye(3), None, r, t)
+        err = np.linalg.norm(img - project(obj, r, t, K, D), axis=1)
+        if best is None or err.mean() < best[2].mean():
+            best = (r, t, err)
+    # Re-fit without the worst tags so a few mislocated ones don't smear their error
+    # over the whole board; errors are then reported for every tag under that pose.
+    r, t, err = best
+    inliers = np.ones(len(err) // 4, bool)
+    for _ in range(3):
+        tag_err = err.reshape(-1, 4).mean(axis=1)
+        keep = tag_err <= max(3 * np.median(tag_err[inliers]), 1.0)
+        if keep.sum() < 4 or np.array_equal(keep, inliers):
+            break
+        inliers = keep
+        pts = np.repeat(inliers, 4)
+        r, t = cv2.solvePnPRefineLM(obj64[pts], norm[pts], np.eye(3), None, r, t)
+        err = np.linalg.norm(img - project(obj, r, t, K, D), axis=1)
+    return r, t, err, inliers
+
+
+def view_geometry(obj, img, rvec, tvec, image_size):
+    """Where the board sits for the camera: off-axis angle, tilt, distance, coverage."""
+    R, _ = cv2.Rodrigues(rvec)
+    pc = (R @ obj.astype(np.float64).T + tvec.reshape(3, 1)).T
+    off_axis = np.degrees(np.arccos(np.clip(pc[:, 2] / np.linalg.norm(pc, axis=1), -1, 1)))
+    centre = pc.mean(axis=0)
+    cos_tilt = abs(R[:, 2] @ centre) / np.linalg.norm(centre)
+    w, h = image_size
+    span = img.max(axis=0) - img.min(axis=0)
+    return {
+        "off_axis_max_deg": float(off_axis.max()),
+        "tilt_deg": float(np.degrees(np.arccos(np.clip(cos_tilt, -1, 1)))),
+        "dist_m": float(np.linalg.norm(centre)),
+        "coverage_pct": float(100 * span[0] * span[1] / (w * h)),
+    }
+
+
+def classify_view(row, ref):
+    """One-line guess at why a view fits badly; ref is the typical (median) kept error."""
+    tol = max(ref, 0.5)
+    calib, refit = row["calib_err_px"], row["refit_err_px"]
+    if refit is None:
+        return "pose solve failed (corners beyond the lens model?)"
+    few_bad = 0 < row["bad_tags"] <= row["n_tags"] // 4
+    if calib is not None and calib > 5 * tol and refit <= 3 * tol and not few_bad:
+        return "calibration's pose for this view is wrong; detections fit fine"
+    if few_bad and refit <= 3 * tol:
+        return f"{row['bad_tags']} mislocated tag(s); rest of the board fits"
+    if refit <= 3 * tol:
+        return "ok"
+    if row["off_axis_max_deg"] > 80:
+        return "board near the fisheye edge (>80 deg off axis)"
+    if row["tilt_deg"] > 70:
+        return "board seen very obliquely (>70 deg)"
+    return "whole board off -- look at the overlay"
+
+
+def write_report(
+    report_dir,
+    cam,
+    image_dir,
+    names,
+    all_obj,
+    all_img,
+    kept,
+    rvecs,
+    tvecs,
+    errs,
+    K,
+    D,
+    fisheye,
+    project,
+    image_size,
+    n_overlays=12,
+):
+    """CSV + printed summary explaining every view's fit, and overlays of the worst ones."""
+    report_dir.mkdir(parents=True, exist_ok=True)
+    calib_pose = {p.name: (r, t, e) for p, r, t, e in zip(kept, rvecs, tvecs, errs)}
+    rows = []
+    for name, obj, img in zip(names, all_obj, all_img):
+        image, board = name.name.rsplit(" board ", 1)
+        m = POSE_RE.search(image)
+        row = {
+            "view": name.name,
+            "image": image,
+            "board": board,
+            "yaw": float(m.group(1)) if m else None,
+            "pitch": float(m.group(2)) if m else None,
+            "status": "kept" if name.name in calib_pose else "rejected",
+            "n_tags": len(obj) // 4,
+            "calib_err_px": calib_pose[name.name][2] if name.name in calib_pose else None,
+            "refit_err_px": None,
+            "refit_all_tags_px": None,
+            "worst_tag_px": None,
+            "bad_tags": 0,
+            "off_axis_max_deg": float("nan"),
+            "tilt_deg": float("nan"),
+            "dist_m": float("nan"),
+            "coverage_pct": float("nan"),
+        }
+        solved = solve_view_pose(obj, img, K, D, fisheye, project)
+        if solved is not None:
+            r, t, err, inliers = solved
+            tag_err = err.reshape(-1, 4).mean(axis=1)
+            row.update(
+                refit_err_px=float(tag_err[inliers].mean()),
+                refit_all_tags_px=float(err.mean()),
+                worst_tag_px=float(tag_err.max()),
+                **view_geometry(obj, img, r, t, image_size),
+            )
+            row["_tag_err"], row["_pose"] = tag_err, (r, t)
+        row["_obj"], row["_img"] = obj, img
+        rows.append(row)
+
+    kept_err = [r["refit_err_px"] for r in rows if r["status"] == "kept" and r["refit_err_px"]]
+    ref = float(np.median(kept_err)) if kept_err else 1.0
+    for row in rows:
+        if "_tag_err" in row:
+            row["bad_tags"] = int((row["_tag_err"] > 5 * max(ref, 0.5)).sum())
+        row["likely_cause"] = classify_view(row, ref)
+
+    cols = [k for k in rows[0] if not k.startswith("_")] + ["likely_cause"]
+    cols = list(dict.fromkeys(cols))
+    csv_path = report_dir / f"{cam}_views.csv"
+    with open(csv_path, "w") as f:
+        f.write(",".join(cols) + "\n")
+        for row in rows:
+            vals = []
+            for c in cols:
+                v = row[c]
+                vals.append("" if v is None else f"{v:.3f}" if isinstance(v, float) else str(v))
+            f.write(",".join(vals) + "\n")
+
+    def badness(row):
+        return max(row["calib_err_px"] or 0.0, row["refit_err_px"] or 1e9)
+
+    worst = sorted(rows, key=badness, reverse=True)
+    print(f"\nPer-view report ({cam}): median kept-view error {ref:.2f}px -> {csv_path}")
+    causes = {}
+    for row in rows:
+        if row["likely_cause"] != "ok":
+            causes[row["likely_cause"]] = causes.get(row["likely_cause"], 0) + 1
+    for cause, n in sorted(causes.items(), key=lambda kv: -kv[1]):
+        print(f"  {n:3d} view(s): {cause}")
+    print("  worst views (calib = error under the calibration's own pose, refit = best pose")
+    print("  for the final intrinsics; off-axis/tilt in deg):")
+    for row in worst[:n_overlays]:
+        c = "-" if row["calib_err_px"] is None else f"{row['calib_err_px']:.1f}"
+        rf = "-" if row["refit_err_px"] is None else f"{row['refit_err_px']:.1f}"
+        print(
+            f"    {row['view']:40s} {row['status']:8s} calib {c:>7s}  refit {rf:>7s}  "
+            f"tags {row['n_tags']:2d} bad {row['bad_tags']:2d}  "
+            f"off-axis {row['off_axis_max_deg']:5.1f}  tilt {row['tilt_deg']:5.1f}  "
+            f"-> {row['likely_cause']}"
+        )
+
+    # Pose grid: usable views per (pitch, yaw) -- which brackets earn their time.
+    poses = sorted({(r["pitch"], r["yaw"]) for r in rows if r["yaw"] is not None})
+    if poses:
+        yaws = sorted({y for _, y in poses})
+        pitches = sorted({p for p, _ in poses})
+        print("  kept/total board views per pose (rows pitch, columns yaw):")
+        print("    pitch\\yaw " + "".join(f"{y:>7.0f}" for y in yaws))
+        for p in pitches:
+            cells = []
+            for y in yaws:
+                at = [r for r in rows if r["pitch"] == p and r["yaw"] == y]
+                k = sum(r["status"] == "kept" for r in at)
+                cells.append(f"{k}/{len(at)}" if at else "-")
+            print(f"    {p:9.1f} " + "".join(f"{c:>7s}" for c in cells))
+        print("    (images with no board view at all are not listed)")
+
+    for i, row in enumerate(worst[:n_overlays]):
+        frame = cv2.imread(str(image_dir / row["image"]), cv2.IMREAD_COLOR)
+        if frame is None:
+            continue
+        det = row["_img"]
+        for p in det:
+            cv2.circle(frame, tuple(int(v) for v in p), 6, (0, 255, 0), 2)
+        if "_pose" in row:
+            proj = project(row["_obj"], *row["_pose"], K, D)
+            for p, q in zip(det, proj):
+                if np.all(np.isfinite(q)):
+                    cv2.line(
+                        frame, tuple(int(v) for v in p), tuple(int(v) for v in q), (0, 0, 255), 2
+                    )
+                    cv2.circle(frame, tuple(int(v) for v in q), 4, (0, 0, 255), -1)
+        text = f"{row['view']}  {row['status']}  refit {row['refit_err_px'] or float('nan'):.1f}px"
+        cv2.putText(frame, text, (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 255, 255), 3)
+        cv2.putText(
+            frame, row["likely_cause"], (30, 115), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3
+        )
+        scale = 1600 / max(frame.shape[:2])
+        if scale < 1:
+            frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        safe = row["view"].replace(" ", "_")
+        cv2.imwrite(str(report_dir / f"{cam}_worst{i:02d}_{safe}.jpg"), frame)
+    print(
+        f"  overlays of the {min(n_overlays, len(worst))} worst views in {report_dir} "
+        "(green = detected corner, red = reprojected)"
+    )
+
+
 def run_camera(cam: str, image_dir: Path, device_dir: Path, args):
     """Calibrate one camera and write its main + debug camera_info YAMLs."""
     spec = CAMERAS[cam]
@@ -800,7 +1162,7 @@ def run_camera(cam: str, image_dir: Path, device_dir: Path, args):
         if spec["model"] == "fisheye"
         else (calibrate_zoom, _project_zoom)
     )
-    K, D, _rvecs, _tvecs, rms, _o, _i, kept, errs = calibrate_robust(
+    K, D, rvecs, tvecs, rms, _o, _i, kept, errs = calibrate_robust(
         all_obj,
         all_img,
         names,
@@ -811,6 +1173,24 @@ def run_camera(cam: str, image_dir: Path, device_dir: Path, args):
     print(f"\nKept {len(kept)} / {len(names)} views after rejection")
     print(f"Overall RMS reprojection error: {rms:.4f} px")
     print_view_errors(kept, errs, spec["model"])
+    if args.report:
+        write_report(
+            image_dir / "report",
+            cam,
+            image_dir,
+            names,
+            all_obj,
+            all_img,
+            kept,
+            rvecs,
+            tvecs,
+            errs,
+            K,
+            D,
+            spec["model"] == "fisheye",
+            _project_fisheye if spec["model"] == "fisheye" else _project_zoom,
+            image_size,
+        )
 
     write_yaml(camera_info(K, D, image_size, spec["main_name"], spec["model"], rms), main_path)
     debug_size = spec["debug_size"]
@@ -825,24 +1205,56 @@ def run_camera(cam: str, image_dir: Path, device_dir: Path, args):
 # ── Entry point ──────────────────────────────────────────────────────────────
 
 
+def find_camera_folders(images: Path):
+    """[(cam, dir)] for each of context/ and zoom/ under `images` that holds images.
+
+    Exits if neither does; warns (and carries on) if only one does.
+    """
+    found, missing = [], []
+    for cam in ("context", "zoom"):
+        d = images / cam
+        has = d.is_dir() and any(p.suffix.lower() in IMAGE_EXTS for p in d.iterdir())
+        (found if has else missing).append((cam, d))
+    if not found:
+        sys.exit(
+            f"No images in {images}/context or {images}/zoom. Capture with "
+            "intrinsics_photo_capture.py --serial, or point --images / --context / --zoom "
+            "at the folders."
+        )
+    for cam, d in missing:
+        print(f"\nWARNING: no {cam} images in {d} -- calibrating {found[0][0]} only.")
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Multi-board AprilGrid camera intrinsic calibration → device config layout"
     )
     parser.add_argument("--serial", required=True, help="Device serial, e.g. vss_00000041")
     parser.add_argument(
+        "--images",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Folder holding context/ and zoom/ (default: <serial>_images next to this "
+        "script, where intrinsics_photo_capture.py --serial saves). Both cameras are "
+        "calibrated; a camera with no images is skipped with a warning.",
+    )
+    parser.add_argument(
         "--context",
         type=Path,
         default=None,
         metavar="IMAGE_DIR",
-        help="Folder of context-camera images (fisheye model)",
+        help="Override: calibrate only these context-camera images (fisheye), "
+        "plus --zoom if also given",
     )
     parser.add_argument(
         "--zoom",
         type=Path,
         default=None,
         metavar="IMAGE_DIR",
-        help="Folder of zoom-camera images (plumb_bob model)",
+        help="Override: calibrate only these zoom-camera images (plumb_bob), "
+        "plus --context if also given",
     )
 
     parser.add_argument(
@@ -879,7 +1291,18 @@ def main():
         action="store_true",
         help="Save annotated debug images to debug_images/ in the image folder",
     )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="Explain every view's fit: report/<cam>_views.csv, a likely cause per bad view, "
+        "kept views per yaw/pitch pose, and overlays of the worst views",
+    )
 
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="log every detection stage from every worker (with its pid) to stderr",
+    )
     parser.add_argument(
         "--jobs",
         type=int,
@@ -902,19 +1325,21 @@ def main():
     )
     args = parser.parse_args()
 
+    serial = normalize_serial(args.serial)
+    device_dir = args.devices_root / serial
+
     requested = [
         (cam, d) for cam, d in (("context", args.context), ("zoom", args.zoom)) if d is not None
     ]
     if not requested:
-        parser.error("pass --context IMAGE_DIR and/or --zoom IMAGE_DIR")
+        images = args.images or Path(__file__).resolve().parent / f"{serial}_images"
+        requested = find_camera_folders(images)
     if args.initial_guess is not None and len(requested) > 1:
         sys.exit("--initial-guess describes one camera; pass only --context or --zoom with it.")
 
-    serial = normalize_serial(args.serial)
-    device_dir = args.devices_root / serial
-
     print(f"\nDevice       : {serial}")
     print(f"Device folder: {device_dir / CAMERA_SUBDIR}")
+    print(f"Cameras      : {', '.join(f'{cam} <- {d}' for cam, d in requested)}")
 
     existing = [p for cam, _ in requested for p in output_paths(device_dir, cam) if p.exists()]
     if not confirm_overwrite(existing, args.yes):
