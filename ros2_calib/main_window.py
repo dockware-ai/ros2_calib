@@ -1751,6 +1751,18 @@ class MainWindow(QMainWindow):
             f"    source_file: ros2_calib\n"
             f"    conversion_timestamp: '{timestamp}'\n"
         )
+        # Fit quality of exactly this transform (including manual tweaks after solving)
+        # over the clicked correspondences, so the EOL UI and reviewers can see it.
+        stats = None
+        if self._is_lidar_cam and self.calib_widget is not None:
+            stats = self.calib_widget.reprojection_error(np.linalg.inv(T))
+        if stats is not None:
+            rms, worst, n = stats
+            content += (
+                f"    reprojection_rms_px: {rms:.3f}\n"
+                f"    reprojection_max_px: {worst:.3f}\n"
+                f"    correspondences: {n}\n"
+            )
         self._merge_into_yaml(file_path, key, content)
 
     @staticmethod

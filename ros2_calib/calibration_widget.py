@@ -1785,6 +1785,26 @@ class CalibrationWidget(QWidget):
     #  Public update API (called by MainWindow)                           #
     # ------------------------------------------------------------------ #
 
+    def reprojection_error(self, T_cam_lidar: np.ndarray | None = None):
+        """(rms_px, max_px, n) of the 2D-3D correspondences under a transform.
+
+        Same model as calibrate(): the clicked 2D points in undistorted pinhole pixels
+        against the LiDAR 3D points projected with K. T_cam_lidar defaults to the
+        displayed extrinsics, so manual tweaks after solving are included. None when
+        there are no correspondences or no camera_info.
+        """
+        if not self.correspondences or self.camerainfo_msg is None:
+            return None
+        T = self.extrinsics if T_cam_lidar is None else T_cam_lidar
+        K = np.array(self.camerainfo_msg.k, dtype=np.float64).reshape(3, 3)
+        raw = list(self.correspondences.keys())
+        pts2d = np.asarray(self._undistort_points_for_calib(raw), dtype=np.float64)
+        pts3d = np.array([self.correspondences[p]["3d_mean"] for p in raw], dtype=np.float64)
+        rvec, _ = cv2.Rodrigues(np.asarray(T[:3, :3], dtype=np.float64))
+        proj, _ = cv2.projectPoints(pts3d, rvec, np.asarray(T[:3, 3], np.float64), K, None)
+        err = np.linalg.norm(proj.reshape(-1, 2) - pts2d.reshape(-1, 2), axis=1)
+        return float(np.sqrt(np.mean(err**2))), float(err.max()), int(len(err))
+
     def update_extrinsics(self, T_lidar_cam: np.ndarray):
         """Update the displayed transform from the extrinsics panel."""
         self.extrinsics = np.linalg.inv(T_lidar_cam)
