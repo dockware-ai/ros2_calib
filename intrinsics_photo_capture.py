@@ -11,6 +11,9 @@ is where aprilgrid_detect.py looks by default:
 
 (--out <dir> saves somewhere else; then pass the detector --images <dir>.)
 
+An existing photo folder is an error; --overwrite deletes the old photos (only once homing
+has succeeded, so a failed start keeps them) and captures new ones.
+
 Addressing follows the slot the unit sits in (--slot, default 1):
 
     CAN interface   vcan<slot>                      (override with --can)
@@ -57,6 +60,7 @@ and --jog on a new unit to home and make one small move on each axis.
 import argparse
 import csv
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -394,6 +398,11 @@ class StreamReader(threading.Thread):
             return self.frame, self.stamp
 
 
+# Everything the capture writes into its output folder (the detector adds report/ and
+# debug_images/ inside the camera folders); --overwrite deletes only these.
+OUTPUT_ENTRIES = {"zoom", "context", "manifest.csv"}
+
+
 def camera_urls(slot: int, user: str, password: str, stream: int):
     urls = {}
     for cam, host in (("zoom", 2), ("context", 3)):
@@ -614,6 +623,12 @@ def parse_args():
     )
     parser.add_argument("--out", type=Path, help="output folder instead (gets zoom/ and context/)")
     parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="delete the photos already in the output folder and capture new ones (deleted "
+        "only once homing succeeds); without it an existing photo folder is an error",
+    )
+    parser.add_argument(
         "--slot",
         type=int,
         default=1,
@@ -719,11 +734,20 @@ def main():
 
     if not args.jog:
         out_dirs = {cam: args.out / cam for cam in urls}
-        if args.out.exists() and any(args.out.iterdir()):
+        old = sorted(args.out.iterdir()) if args.out.exists() else []
+        if old and not args.overwrite:
             raise SystemExit(
-                f"{args.out} is not empty -- move or delete the old photos first, "
-                "or pass --out <new folder>"
+                f"{args.out} already has photos -- pass --overwrite to delete them and "
+                "capture new ones, or --out <new folder>"
             )
+        foreign = [e.name for e in old if e.name not in OUTPUT_ENTRIES]
+        if foreign:
+            raise SystemExit(
+                f"{args.out} holds files this script did not write ({', '.join(foreign)}) "
+                "-- not deleting it; move them or use --out <new folder>"
+            )
+        if old:
+            print(f"--overwrite: the photos in {args.out} will be deleted once homing succeeds")
 
     signal.signal(signal.SIGTERM, _sigterm)
     bus = TmclBus(can_if)
@@ -778,6 +802,13 @@ def main():
             print("jog complete")
             return
 
+        for e in old:  # --overwrite; only entries this script writes (checked above)
+            if e.is_dir():
+                shutil.rmtree(e)
+            else:
+                e.unlink()
+        if old:
+            print(f"deleted the old photos in {args.out}")
         for d in out_dirs.values():
             d.mkdir(parents=True, exist_ok=True)
         manifest = (args.out / "manifest.csv").open("w", newline="")
