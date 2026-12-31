@@ -50,7 +50,8 @@ Motor safety -- a wrong command here can drive an axis into its hard stop:
   * Absolute moves only; every target is checked against the axis range up front and the
     run is refused rather than clamped.
   * Each move is confirmed (position-reached flag + actual position within tolerance) with
-    a timeout. An unexpected limit switch, a timeout or any error stops both motors.
+    a timeout. An unexpected limit switch, a timeout or any error stops both motors. (The
+    left switch may stay pressed for the first few degrees when leaving it after homing.)
   * Ctrl-C / SIGTERM / any exception stops both motors (MST + reference-search stop).
 
 Use --dry-run first to print the plan and the exact CAN frames without touching the bus,
@@ -128,7 +129,10 @@ AP_LAST_REF_POS = 197  # position just before the zero reset (left drift)
 POS_TOLERANCE_DEG = 0.05
 # Default sweep (deg), dialed in on the EOL station: min, max, brackets.
 DEFAULT_SWEEP = {"yaw": (35.0, 215.0, 16), "pitch": (1.0, 90.0, 4)}
-LEFT_SWITCH_GRACE_DEG = 0.5  # below this the left switch may still read pressed after homing
+# Homing leaves both axes on the left switch, and how far one travels before the switch lets
+# go varies from unit to unit. Below these angles a pressed left switch is not an error:
+LEFT_SWITCH_GRACE_DEG = 0.5  # moving towards the switch
+LEFT_SWITCH_RELEASE_DEG = 5.0  # moving away from it, or holding still
 
 
 def axis_parameters(axis: Axis, speed_deg_s: float, accel_deg_s2: float):
@@ -320,6 +324,12 @@ def move_to(bus: TmclBus, targets: dict, speed: float, accel: float):
             raise TmclError(f"{axis.name} target {deg} deg outside 0..{axis.max_deg}")
         goal[axis] = axis.usteps(deg)
     start = {axis: axis.deg(bus.gap(axis, AP_ACTUAL_POS)) for axis in goal}
+    left_ok_below = {
+        axis: LEFT_SWITCH_RELEASE_DEG
+        if targets[axis] >= start[axis] - POS_TOLERANCE_DEG
+        else LEFT_SWITCH_GRACE_DEG
+        for axis in goal
+    }
     for axis, us in goal.items():
         bus.cmd(axis, MVP, MVP_ABS, us)
     travel = max(abs(targets[a] - start[a]) for a in goal)
@@ -332,9 +342,11 @@ def move_to(bus: TmclBus, targets: dict, speed: float, accel: float):
             pos = bus.gap(axis, AP_ACTUAL_POS)
             if bus.gap(axis, AP_RIGHT_SWITCH):
                 raise TmclError(f"{axis.name} RIGHT limit switch hit moving to {targets[axis]}")
-            # Homing zeroes on the left switch edge, so it may still read pressed near 0.
-            if axis.deg(pos) > LEFT_SWITCH_GRACE_DEG and bus.gap(axis, AP_LEFT_SWITCH):
-                raise TmclError(f"{axis.name} LEFT limit switch hit moving to {targets[axis]}")
+            if axis.deg(pos) > left_ok_below[axis] and bus.gap(axis, AP_LEFT_SWITCH):
+                raise TmclError(
+                    f"{axis.name} LEFT limit switch pressed at {axis.deg(pos):.2f} deg, moving "
+                    f"from {start[axis]:.2f} to {targets[axis]:.2f}"
+                )
             if bus.gap(axis, AP_POS_REACHED):
                 pos = bus.gap(axis, AP_ACTUAL_POS)
                 if abs(axis.deg(pos - us)) > POS_TOLERANCE_DEG:
